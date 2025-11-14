@@ -14,6 +14,7 @@ import (
 	"google.golang.org/api/calendar/v3"
 	"google.golang.org/api/option"
 	"github.com/samber/lo"
+	"github.com/alexflint/go-arg"
 )
 
 var COL_MAP = [...] string {
@@ -33,6 +34,11 @@ var COL_MAP = [...] string {
 	"status",
 	"internalId",
 	"publicId",
+}
+
+var args struct {
+	File string `arg:"positional"`
+	Sheet string `arg:"positional"`
 }
 
 func pp(v any) {
@@ -145,7 +151,6 @@ func updateEvent(
 ) map[string]string {
 
 	calId := getCalId(idField)
-	_ = calId
 	eventId := rowObj[idField]
 	startObj, endObj := getEventTimes(rowObj)
 
@@ -189,9 +194,11 @@ func updateEvent(
 }
 
 func main() {
+	arg.MustParse(&args)
+
 	calendarSrv := GetCalendarService(os.Getenv("KEY_FILE"))
 
-	f, err := excelize.OpenFile(os.Args[1])
+	f, err := excelize.OpenFile(args.File)
 
 	if err != nil {
 		fmt.Println(err)
@@ -204,7 +211,7 @@ func main() {
 		}
 	}()
 
-	rows, err := f.GetRows("test")
+	rows, err := f.GetRows(args.Sheet)
 	rows = rows[1:]
 
 	if err != nil {
@@ -212,13 +219,14 @@ func main() {
 		return
 	}
 
-	idx, _ := f.GetSheetIndex("test")
+	idx, _ := f.GetSheetIndex(args.Sheet)
 	f.SetActiveSheet(idx)
 
 	rowIdx := 0
 	for _, row := range rows {
 		rowObj := rowToMap(row)
 
+		// delete row from sheet, do not increment rowIdx
 		if rowObj["status"] == "delete" {
 			deleteEvent("internalId", rowObj, calendarSrv)
 
@@ -226,7 +234,7 @@ func main() {
 				deleteEvent("publicId", rowObj, calendarSrv)
 			}
 
-			f.RemoveRow("test", rowIdx + 2)
+			f.RemoveRow(args.Sheet, rowIdx + 2)
 			continue
 		}
 
@@ -238,8 +246,10 @@ func main() {
 		}
 
 		// set event id fields (+2 offset for headers)
-		f.SetCellValue("test", fmt.Sprintf("O%d", rowIdx + 2), rowObj["internalId"])
-		f.SetCellValue("test", fmt.Sprintf("P%d", rowIdx + 2), rowObj["publicId"])
+		f.SetCellValue(args.Sheet, fmt.Sprintf("O%d", rowIdx + 2), 
+			rowObj["internalId"])
+		f.SetCellValue(args.Sheet, fmt.Sprintf("P%d", rowIdx + 2), 
+			rowObj["publicId"])
 
 		rowIdx++
 	}
