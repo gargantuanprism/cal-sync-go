@@ -1,5 +1,5 @@
 cal_sync
 .env*
-cred
-xls
+cred/*.json
+xls/*.xls*
 
