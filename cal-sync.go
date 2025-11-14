@@ -3,17 +3,17 @@ package main
 import (
 	"fmt"
 	"os"
-	_ "context"
+	"context"
 	"time"
-	_ "log"
+	"log"
 	"strconv"
 	"strings"
+	"encoding/json"
 
 	"github.com/xuri/excelize/v2"
 	"google.golang.org/api/calendar/v3"
-	_ "google.golang.org/api/option"
+	"google.golang.org/api/option"
 	"github.com/samber/lo"
-	"github.com/google/uuid"
 )
 
 var COL_MAP = [...] string {
@@ -35,14 +35,32 @@ var COL_MAP = [...] string {
 	"publicId",
 }
 
-func GetCalendarService(credFile string) *calendar.Service {
-	// ctx := context.Background()
-	// srv, err := calendar.NewService(ctx, option.WithCredentialsFile(credFile))
-	// if err != nil {
-	// 	log.Fatalf("Unable to retrieve Calendar client: %v", err)
-	// }
+func pp(v any) {
+	b, _ := json.MarshalIndent(v, "", "  ")
+	fmt.Println(string(b))
+}
 
-	return nil
+func ppc(v any) {
+	b, _ := json.Marshal(v)
+	fmt.Println(string(b))
+}
+
+func GetCalendarService(credFile string) *calendar.Service {
+	ctx := context.Background()
+	srv, err := calendar.NewService(ctx, option.WithCredentialsFile(credFile))
+	if err != nil {
+		log.Fatalf("Unable to retrieve Calendar client: %v", err)
+	}
+
+	return srv
+}
+
+func getCalId(idField string) string {
+	if idField == "internalId" {
+		return os.Getenv("INTERNAL_CALENDAR_ID")
+	}
+
+	return os.Getenv("PUBLIC_CALENDAR_ID")
 }
 
 func rowToMap(row []string) map[string]string {
@@ -66,8 +84,6 @@ func getEventTimes(
 	endObj := &calendar.EventDateTime{
 		TimeZone: os.Getenv("TZ"),
 	}
-	_ = startObj
-	_ = endObj
 
 	startTime, _ := time.ParseInLocation(time.DateOnly, rowObj["date"], 
 		time.Local)
@@ -104,10 +120,21 @@ func getEventTimes(
 		endObj.DateTime = endTime.Format(time.RFC3339)
 	}
 
-	fmt.Printf("%+v\n", startObj)
-	fmt.Printf("%+v\n", endObj)
-
 	return startObj, endObj
+}
+
+func deleteEvent(
+	idField string, 
+	rowObj map[string]string,
+	srv *calendar.Service,
+) {
+	eventId := rowObj[idField]
+	fmt.Printf("DELETE %s %s (%s)\n", rowObj["title"], eventId, idField)
+	err := srv.Events.Delete(getCalId(idField), rowObj[idField]).Do()
+
+	if err != nil {
+		log.Fatalf("Unable to delete event: %v", err)
+	}
 }
 
 // update public or private event, mutate rowObj
@@ -117,41 +144,43 @@ func updateEvent(
 	srv *calendar.Service,
 ) map[string]string {
 
-	calId := os.Getenv("PUBLIC_CALENDAR_ID")
-	if idField == "internalId" {
-		calId = os.Getenv("INTERNAL_CALENDAR_ID")
-	}
+	calId := getCalId(idField)
 	_ = calId
-
 	eventId := rowObj[idField]
+	startObj, endObj := getEventTimes(rowObj)
 
-	startTime, endTime := getEventTimes(rowObj)
-	_ = startTime
-	_ = endTime
+	location := rowObj["location"]
+	if lo.IsEmpty(location) {
+		location = os.Getenv("DEFAULT_LOCATION")
+	}
 
-	// ev := &calendar.Event{
-	// 	Summary: fmt.Sprintf("[%s] %s", rowObj["eventType"], rowObj["title"]),
-	// 	Description: rowObj["desc"],
-	// 	Start: &calendar.EventDateTime{
-	// 		DateTime: rowObj["date"] + "T" + rowObj["start"],
-	// 		TimeZone: "America/Los_Angeles",
-	// 	},
-	// 	End: &calendar.EventDateTime{
-	// 		DateTime: rowObj["date"] + "T" + rowObj["end"],
-	// 		TimeZone: "America/Los_Angeles",
-	// 	},
-	// }
-
-	// fmt.Printf("%+v\n", ev)
+	eventBody := &calendar.Event{
+		Summary: fmt.Sprintf("[%s] %s", rowObj["eventType"], rowObj["title"]),
+		Description: rowObj["desc"],
+		Start: startObj,
+		End: endObj,
+	}
 
 	// create event
 	if lo.IsEmpty(eventId) {
-		eventId = uuid.NewString()
-		fmt.Printf("(%s) creating %s\n", idField, rowObj["title"])
+		fmt.Printf("CREATE %s %s (%s)\n", rowObj["title"], "", idField)
+
+		// eventId = uuid.NewString()
+		eventResp, err := srv.Events.Insert(calId, eventBody).Do()
+		if err != nil {
+			log.Fatalf("Unable to create event: %v", err)
+		}
+
+		eventId = eventResp.Id
 
 	// update event
 	} else {
-		fmt.Printf("(%s) updating %s\n", idField, rowObj["title"])
+		fmt.Printf("UPDATE %s %s (%s)\n", rowObj["title"], eventId, idField)
+
+		_, err := srv.Events.Update(calId, eventId, eventBody).Do()
+		if err != nil {
+			log.Fatalf("Unable to update event: %v", err)
+		}
 	}
 
 	rowObj[idField] = eventId
@@ -186,18 +215,35 @@ func main() {
 	idx, _ := f.GetSheetIndex("test")
 	f.SetActiveSheet(idx)
 
-	for i, row := range rows {
+	rowIdx := 0
+	for _, row := range rows {
 		rowObj := rowToMap(row)
+
+		if rowObj["status"] == "delete" {
+			deleteEvent("internalId", rowObj, calendarSrv)
+
+			if lo.IsNotEmpty(rowObj["publicId"]) {
+				deleteEvent("publicId", rowObj, calendarSrv)
+			}
+
+			f.RemoveRow("test", rowIdx + 2)
+			continue
+		}
 
 		// update internal calendar for all events
 		rowObj = updateEvent("internalId", rowObj, calendarSrv)
-		// fmt.Printf("%+v\n", rowObj)
+
+		if rowObj["eventType"] != "Internal/private" {
+			rowObj = updateEvent("publicId", rowObj, calendarSrv)
+		}
 
 		// set event id fields (+2 offset for headers)
-		f.SetCellValue("test", fmt.Sprintf("O%d", i + 2), rowObj["internalId"])
-		f.SetCellValue("test", fmt.Sprintf("P%d", i + 2), rowObj["publicId"])
+		f.SetCellValue("test", fmt.Sprintf("O%d", rowIdx + 2), rowObj["internalId"])
+		f.SetCellValue("test", fmt.Sprintf("P%d", rowIdx + 2), rowObj["publicId"])
+
+		rowIdx++
 	}
 
-	// f.Save()
+	f.Save()
 }
 
