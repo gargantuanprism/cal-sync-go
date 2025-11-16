@@ -9,8 +9,14 @@ if [ $? -eq 0 ]; then
   date_cmd=gdate
 fi
 
+watch_cmd="fswatch -1"
+uname | grep -q 'Linux'
+if [ $? -eq 0 ]; then
+  watch_cmd="inotifywait"
+fi
+
 while true; do
-  fswatch -1 "$xls"
+  $watch_cmd "$xls"
 
   sheet=$($date_cmd +%Y-%m)
   echo $sheet
