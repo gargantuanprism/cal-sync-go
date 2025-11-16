@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"encoding/json"
+	"slices"
 
 	"github.com/xuri/excelize/v2"
 	"google.golang.org/api/calendar/v3"
@@ -39,16 +40,48 @@ var COL_MAP = [...] string {
 var args struct {
 	File string `arg:"positional"`
 	Sheet string `arg:"positional"`
+	List bool `default:"false"`
+	DryRun bool `default:"false" arg:"--dry-run"`
+	DeleteAll bool `default:"false" arg:"--delete-all"`
+}
+
+type idDbEntry struct {
+	Public []string   `json:"public"`
+	Internal []string `json:"internal"`
 }
 
 func pp(v any) {
-	b, _ := json.MarshalIndent(v, "", "  ")
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		panic(err)
+	}
 	fmt.Println(string(b))
 }
 
 func ppc(v any) {
 	b, _ := json.Marshal(v)
 	fmt.Println(string(b))
+}
+
+func deepCopyJSON(v any, rv any) {
+	b, _ := json.Marshal(v)
+	_ = json.Unmarshal(b, &rv)
+}
+
+func loadIdDb(fileName string) map[string]idDbEntry {
+	rv := make(map[string]idDbEntry)
+
+	if _, err := os.Stat(fileName); err == nil {
+		data, _ := os.ReadFile(fileName)
+		_ = json.Unmarshal(data, &rv)
+	}
+	
+	return rv
+}
+
+func writeIdDb(fileName string, idDb map[string]idDbEntry) {
+	data, _ := json.MarshalIndent(idDb, "", "  ")
+	_ = os.WriteFile(fileName, data, 0644)
 }
 
 func GetCalendarService(credFile string) *calendar.Service {
@@ -130,13 +163,18 @@ func getEventTimes(
 }
 
 func deleteEvent(
-	idField string, 
-	rowObj map[string]string,
+	eventId string,
+	calId string,
 	srv *calendar.Service,
+	dryRun bool,
 ) {
-	eventId := rowObj[idField]
-	fmt.Printf("DELETE %s %s (%s)\n", rowObj["title"], eventId, idField)
-	err := srv.Events.Delete(getCalId(idField), rowObj[idField]).Do()
+	fmt.Printf("DELETE %s (%s)\n", eventId, calId)
+
+	if dryRun {
+		return
+	}
+
+	err := srv.Events.Delete(calId, eventId).Do()
 
 	if err != nil {
 		log.Fatalf("Unable to delete event: %v", err)
@@ -148,6 +186,7 @@ func updateEvent(
 	idField string, 
 	rowObj map[string]string,
 	srv *calendar.Service,
+	dryRun bool,
 ) map[string]string {
 
 	calId := getCalId(idField)
@@ -168,7 +207,12 @@ func updateEvent(
 
 	// create event
 	if lo.IsEmpty(eventId) {
-		fmt.Printf("CREATE %s %s (%s)\n", rowObj["title"], "", idField)
+		fmt.Printf("CREATE %s %s %s (%s)\n", rowObj["date"], rowObj["title"], "", 
+			idField)
+
+		if dryRun {
+			return rowObj
+		}
 
 		// eventId = uuid.NewString()
 		eventResp, err := srv.Events.Insert(calId, eventBody).Do()
@@ -180,7 +224,12 @@ func updateEvent(
 
 	// update event
 	} else {
-		fmt.Printf("UPDATE %s %s (%s)\n", rowObj["title"], eventId, idField)
+		fmt.Printf("UPDATE %s %s %s (%s)\n", rowObj["date"], rowObj["title"], 
+			eventId, idField)
+
+		if dryRun {
+			return rowObj
+		}
 
 		_, err := srv.Events.Update(calId, eventId, eventBody).Do()
 		if err != nil {
@@ -197,6 +246,7 @@ func main() {
 	arg.MustParse(&args)
 
 	calendarSrv := GetCalendarService(os.Getenv("KEY_FILE"))
+	idDb := loadIdDb("./db/iddb.json")
 
 	f, err := excelize.OpenFile(args.File)
 
@@ -219,41 +269,106 @@ func main() {
 		return
 	}
 
+	if args.DeleteAll {
+		for _, id := range idDb[args.Sheet].Internal {
+			deleteEvent(id, getCalId("internalId"), calendarSrv, args.DryRun)
+		}
+
+		for _, id := range idDb[args.Sheet].Public {
+			deleteEvent(id, getCalId("publicId"), calendarSrv, args.DryRun)
+		}
+
+		e := idDb[args.Sheet]
+		e.Internal = make([]string, 0)
+		e.Public = make([]string, 0)
+		idDb[args.Sheet] = e
+
+		writeIdDb("./db/iddb.json", idDb)
+
+		return
+	}
+
+	// collect current rows as maps
+	rowMaps := lo.Map(rows, func(row []string, _ int) map[string]string {
+		return rowToMap(row)
+	})
+
+	if args.List {
+		pp(rowMaps)
+		return
+	}
+
 	idx, _ := f.GetSheetIndex(args.Sheet)
 	f.SetActiveSheet(idx)
 
-	rowIdx := 0
-	for _, row := range rows {
-		rowObj := rowToMap(row)
-
-		// delete row from sheet, do not increment rowIdx
-		if rowObj["status"] == "delete" {
-			deleteEvent("internalId", rowObj, calendarSrv)
-
-			if lo.IsNotEmpty(rowObj["publicId"]) {
-				deleteEvent("publicId", rowObj, calendarSrv)
-			}
-
-			f.RemoveRow(args.Sheet, rowIdx + 2)
-			continue
+	if _, ok := idDb[args.Sheet]; !ok {
+		idDb[args.Sheet] = idDbEntry{
+			Internal: make([]string, 0),
+			Public: make([]string, 0),
 		}
+	}
+
+	curInternalIds := lo.Map(rowMaps, func(row map[string]string, _ int) string {
+		return row["internalId"]
+	})
+	curPublicIds := lo.Map(rowMaps, func(row map[string]string, _ int) string {
+		return row["publicId"]
+	})
+
+	// compare id diffs, delete missing
+	internalDiff, _ := lo.Difference(idDb[args.Sheet].Internal, curInternalIds)
+	for _, id := range internalDiff {
+		deleteEvent(id, getCalId("internalId"), calendarSrv, args.DryRun)
+
+		e := idDb[args.Sheet]
+		e.Internal = lo.Without(e.Internal, id)
+		idDb[args.Sheet] = e
+	}
+
+	publicDiff, _ := lo.Difference(idDb[args.Sheet].Public, curPublicIds)
+	for _, id := range publicDiff {
+		deleteEvent(id, getCalId("publicId"), calendarSrv, args.DryRun)
+
+		e := idDb[args.Sheet]
+		e.Public = lo.Without(e.Public, id)
+		idDb[args.Sheet] = e
+	}
+
+	for i, rowObj := range rowMaps {
 
 		// update internal calendar for all events
-		rowObj = updateEvent("internalId", rowObj, calendarSrv)
+		rowObj = updateEvent("internalId", rowObj, calendarSrv, args.DryRun)
 
 		if rowObj["eventType"] != "Internal/private" {
-			rowObj = updateEvent("publicId", rowObj, calendarSrv)
+			rowObj = updateEvent("publicId", rowObj, calendarSrv, args.DryRun)
 		}
 
 		// set event id fields (+2 offset for headers)
-		f.SetCellValue(args.Sheet, fmt.Sprintf("O%d", rowIdx + 2), 
+		f.SetCellValue(args.Sheet, fmt.Sprintf("O%d", i + 2), 
 			rowObj["internalId"])
-		f.SetCellValue(args.Sheet, fmt.Sprintf("P%d", rowIdx + 2), 
+		f.SetCellValue(args.Sheet, fmt.Sprintf("P%d", i + 2), 
 			rowObj["publicId"])
 
-		rowIdx++
+		// gross
+		e := idDb[args.Sheet]
+
+		// write event ids to json
+		if lo.IsNotEmpty(rowObj["internalId"]) && 
+		!slices.Contains(e.Internal, rowObj["internalId"]) {
+			e.Internal = append(e.Internal, rowObj["internalId"])
+		}
+
+		if lo.IsNotEmpty(rowObj["publicId"]) && 
+		!slices.Contains(e.Public, rowObj["publicId"]) {
+			e.Public = append(e.Public, rowObj["publicId"])
+		}
+
+		idDb[args.Sheet] = e
 	}
 
-	f.Save()
+	if !args.DryRun {
+		writeIdDb("./db/iddb.json", idDb)
+		f.Save()
+	}
 }
 

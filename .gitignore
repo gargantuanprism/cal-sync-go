@@ -2,4 +2,5 @@ cal_sync
 .env*
 cred/*.json
 xls/*.xls*
+db/*.json
 
